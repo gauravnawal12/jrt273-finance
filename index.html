@@ -1968,8 +1968,6 @@ function defYD() {
     sgtIncome:      [],  // { id, date, name, amount, mode, remark }
     miscIncome:     [],  // { id, date, desc, amount, mode }
     journal:        [],  // { id, date, type, from, to, amount, party, desc }
-    trustExpenses:  [],  // { id, date, amount, category, name, mode, paid, remark, source } source='tabler'|'treasurer'
-    trustSettings:  { bankOpen:0, cashOpen:0 },  // JRT Trust opening balances
     members:        [],  // { id, name, type, status }
     budgets:       {},  // { categoryName: { annual, q1, q2, q3, q4 } }
     settings: { bankOpen:0, cashOpen:0 }
@@ -2004,8 +2002,6 @@ function load() {
         if (!yd.expenses)       yd.expenses = [];
         if (!yd.budgets)        yd.budgets = {};
         if (!yd.settings)       yd.settings = { bankOpen:0, cashOpen:0 };
-        if (!yd.trustExpenses)  yd.trustExpenses = [];
-        if (!yd.trustSettings)  yd.trustSettings = { bankOpen:0, cashOpen:0 };
       });
       /* Ensure subscription rates exist */
       if (!parsed.subRates || !parsed.subRates.length) parsed.subRates = defSubRates();
@@ -3645,7 +3641,7 @@ async function syncLoad() {
     if (cfg.passwords  && cfg.passwords.treasurer && cfg.passwords.chairman) S.passwords = cfg.passwords;
 
     /* Year data + pending in parallel */
-    const [ydData, pend] = await Promise.all([API.getData(cYear), API.getPending(cYear)]);
+    const [ydData, pend] = await Promise.all([API.getData(cYear), API.getPending('')]);
     if (ydData && ydData.data) {
       const d = ydData.data;
       ['members','journal','subscriptions','sgtIncome','miscIncome','expenses'].forEach(k=>{ if(!d[k]) d[k]=[]; });
@@ -3668,6 +3664,7 @@ async function syncLoad() {
       }
     }
     if (S._pendingSync) { delete S._pendingSync; }
+    healLedger();
 
     S._everSynced = true;
     isOnline = true;
@@ -3701,8 +3698,43 @@ function stopPolling() {
   if (_pollTimer) { clearInterval(_pollTimer); _pollTimer = null; }
 }
 
+/* Self-heal: every approved/paid pending item of this year must have a ledger expense.
+   Recovers items lost when a stale device overwrote the year data. */
+function healLedger() {
+  if (typeof canEd!=='function' || !canEd()) return false;
+  const d = yd(); if (!d) return false;
+  if (!d.expenses) d.expenses = [];
+  const have = new Set(d.expenses.map(e=>String(e.pendingId||'')).filter(Boolean));
+  let n = 0;
+  (S.pending||[]).forEach(p=>{
+    const st=(p.status||'').toLowerCase();
+    if (p.year!==cYear || (st!=='approved' && st!=='paid') || have.has(String(p.id))) return;
+    d.expenses.push({ id:genId('exp'), date:isoToLocalDate(p.date||''), amount:p.amount, category:p.category,
+      name:p.submittedBy, mode:p.mode, period:dateToQ(isoToLocalDate(p.date||'')), paid:st==='paid',
+      remark:(p.remark||'')+' [Tabler submitted]', pendingId:p.id });
+    n++;
+  });
+  if (n) { svSync(); toast('🔧 Restored '+n+' approved expense'+(n>1?'s':'')+' missing from ledger'); }
+  return n>0;
+}
+async function _pollPending() {
+  try {
+    const pend = await API.getPending('');
+    if (pend && pend.items) {
+      const items = pend.items.map(normalisePendingItem);
+      const sig = x => x.map(p=>p.id+':'+p.status).sort().join('|');
+      const srvIds = new Set(items.map(p=>String(p.id)));
+      const locOnly = (S.pending||[]).filter(p=>!srvIds.has(String(p.id)) && !isSynced(p.id));
+      if (sig(items) !== sig((S.pending||[]).filter(p=>srvIds.has(String(p.id))))) {
+        S.pending = [...items, ...locOnly]; sv(); updatePendingBadge(); healLedger();
+        if (document.getElementById('moPending')?.classList.contains('open')) renderPendingList();
+      }
+    }
+  } catch(e) {}
+}
 async function _poll() {
   if (!API.url || isSyncing || _syncTimer) return;
+  if (typeof canEd==='function' && canEd()) _pollPending();
   try {
     const ts = await API.call('getUpdatedAt', { year: cYear });
     if (ts && ts.updatedAt && ts.updatedAt !== _lastServerTs) {
@@ -3711,8 +3743,7 @@ async function _poll() {
       const ydData = await API.getData(cYear);
       if (ydData && ydData.data) {
         const d = ydData.data;
-        ['members','journal','subscriptions','sgtIncome','miscIncome','expenses','trustExpenses'].forEach(k=>{ if(!d[k]) d[k]=[]; });
-        if (!d.trustSettings) d.trustSettings = { bankOpen:0, cashOpen:0 };
+        ['members','journal','subscriptions','sgtIncome','miscIncome','expenses'].forEach(k=>{ if(!d[k]) d[k]=[]; });
         if (!d.budgets)  d.budgets  = {};
         if (!d.settings) d.settings = { bankOpen:0, cashOpen:0 };
         S.yearData[cYear] = d;
@@ -3792,7 +3823,7 @@ function saveTablerPins() {
    PENDING APPROVALS
    ═══════════════════════════════════════════════════════════ */
 function updatePendingBadge() {
-  const pending = (S.pending || []).filter(p => p.year === cYear && (p.status||'').toLowerCase() === 'pending');
+  const pending = (S.pending || []).filter(p => (p.status||'').toLowerCase() === 'pending');
   const banner  = document.getElementById('pendingApprovalsBanner');
   const countEl = document.getElementById('pendingCount');
   if (banner && canEd()) {
@@ -3805,7 +3836,7 @@ async function openPendingModal() {
   /* Refresh from backend if online */
   if (API.url) {
     try {
-      const pend = await API.getPending(cYear);
+      const pend = await API.getPending('');
       if (pend && pend.items) {
         /* Normalise status to lowercase for consistent comparison */
         S.pending = pend.items.map(normalisePendingItem);
@@ -3818,7 +3849,7 @@ async function openPendingModal() {
 }
 
 function renderPendingList() {
-  const pending = (S.pending || []).filter(p => p.year === cYear);
+  const pending = (S.pending || []).slice();
   const el = document.getElementById('pendingList');
   if (!pending.length) {
     el.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text-muted)">✅ No pending submissions for this year.</div>';
@@ -3837,7 +3868,7 @@ function renderPendingList() {
           <div style="flex:1">
             <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:4px">${p.category} — ${p.remark||'No description'}</div>
             <div style="font-size:11px;color:var(--text-muted)">
-              ${p.submittedBy} · ${isoToLocalDate(p.date||'')} · <span class="badge b-${(p.mode||'cash').toLowerCase()}">${p.mode}</span> · Q${p.period||dateToQ(p.date)} ${statusBadge}
+              ${p.submittedBy} · ${isoToLocalDate(p.date||'')} · FY ${p.year} · <span class="badge b-${(p.mode||'cash').toLowerCase()}">${p.mode}</span> · Q${p.period||dateToQ(p.date)} ${statusBadge}
             </div>
             ${p.rejectReason && (p.status||'').toLowerCase()==='rejected' ? `<div style="font-size:11px;color:var(--red);margin-top:4px">Rejection reason: ${p.rejectReason}</div>` : ''}
           </div>
@@ -3857,6 +3888,7 @@ function renderPendingList() {
 async function approveExp(id) {
   const p = (S.pending || []).find(x => x.id === id);
   if (!p) return;
+  if (p.year && p.year !== cYear) { toast('⚠ This expense belongs to FY '+p.year+'. Switch to that year (top link) and approve it there.'); return; }
 
   /* Add to main expense ledger */
   const exp = {
@@ -4112,7 +4144,7 @@ async function loadTablerHistory() {
   /* Try to get fresh data from backend */
   if (API.url) {
     try {
-      const pend = await API.getPending(cYear);
+      const pend = await API.getPending('');
       if (pend && pend.items) {
         /* Normalise status to lowercase for consistent comparison */
         S.pending = pend.items.map(normalisePendingItem);
@@ -4121,7 +4153,7 @@ async function loadTablerHistory() {
     } catch(e) { /* use local */ }
   }
 
-  const myExp = (S.pending || []).filter(p => p.year === cYear && p.submittedBy === tablerUser.name);
+  const myExp = (S.pending || []).filter(p => p.submittedBy === tablerUser.name);
 
   /* Compute unpaid totals */
   /* 'approved' = treasurer approved but not yet paid out
