@@ -3656,7 +3656,8 @@ async function syncLoad() {
     const normPend = (arr) => (arr || []).map(normalisePendingItem);
     const srvPend = normPend((pend && pend.items) ? pend.items : []);
     const srvIds  = new Set(srvPend.map(p => String(p.id)));
-    const locOnly = (S.pending || []).filter(p => !srvIds.has(String(p.id)));
+    /* Keep only never-acknowledged local items; anything the server once had but no longer has is stale */
+    const locOnly = (S.pending || []).filter(p => !srvIds.has(String(p.id)) && !isSynced(p.id));
     S.pending = [...srvPend, ...locOnly];
     for (const p of locOnly) {
       if (!isSynced(p.id)) {
@@ -3664,7 +3665,7 @@ async function syncLoad() {
       }
     }
     if (S._pendingSync) { delete S._pendingSync; }
-    healLedger();
+    healLedger(); healPendingStatus();
 
     S._everSynced = true;
     isOnline = true;
@@ -3704,6 +3705,18 @@ function healLedger() {
   if (typeof canEd!=='function' || !canEd()) return false;
   const d = yd(); if (!d) return false;
   if (!d.expenses) d.expenses = [];
+  /* Relink ledger expenses whose pendingId points to a record that no longer exists */
+  let relinked = 0;
+  const pIds = new Set((S.pending||[]).map(p=>String(p.id)));
+  const linked = new Set(d.expenses.map(e=>String(e.pendingId||'')).filter(x=>pIds.has(x)));
+  d.expenses.forEach(e=>{
+    if (!e.pendingId || pIds.has(String(e.pendingId))) return;
+    const m = (S.pending||[]).find(p => !linked.has(String(p.id)) && p.year===cYear &&
+      p.submittedBy===e.name && +p.amount===+e.amount && p.category===e.category &&
+      isoToLocalDate(p.date||'')===e.date);
+    if (m) { e.pendingId = m.id; linked.add(String(m.id)); relinked++; }
+  });
+  if (relinked) svSync();
   const have = new Set(d.expenses.map(e=>String(e.pendingId||'')).filter(Boolean));
   let n = 0;
   (S.pending||[]).forEach(p=>{
@@ -3717,6 +3730,24 @@ function healLedger() {
   if (n) { svSync(); toast('🔧 Restored '+n+' approved expense'+(n>1?'s':'')+' missing from ledger'); }
   return n>0;
 }
+/* Self-heal #2: pending record status must match its ledger expense.
+   ledger paid -> 'paid'; ledger unpaid -> 'approved'. Rejected records are left alone.
+   Fixes cases where a status call to the backend silently failed. */
+function healPendingStatus() {
+  if (typeof canEd!=='function' || !canEd() || !API.url) return;
+  const d = yd(); if (!d || !d.expenses) return;
+  const byP = {}; d.expenses.forEach(e=>{ if (e.pendingId) byP[String(e.pendingId)] = e; });
+  (S.pending||[]).forEach(p=>{
+    const e = byP[String(p.id)]; if (!e || p.year!==cYear) return;
+    const st=(p.status||'').toLowerCase();
+    if (st==='rejected' && p.rejectReason!=='Removed by Treasurer') return;
+    const want = e.paid ? 'paid' : 'approved';
+    if (st !== want) {
+      p.status = want; sv();
+      API.reviewExpense(p.year, p.id, want, '').catch(()=>{ p.status = st; });
+    }
+  });
+}
 async function _pollPending() {
   try {
     const pend = await API.getPending('');
@@ -3726,10 +3757,11 @@ async function _pollPending() {
       const srvIds = new Set(items.map(p=>String(p.id)));
       const locOnly = (S.pending||[]).filter(p=>!srvIds.has(String(p.id)) && !isSynced(p.id));
       if (sig(items) !== sig((S.pending||[]).filter(p=>srvIds.has(String(p.id))))) {
-        S.pending = [...items, ...locOnly]; sv(); updatePendingBadge(); healLedger();
+        S.pending = [...items, ...locOnly]; sv(); updatePendingBadge(); healLedger(); healPendingStatus();
         if (document.getElementById('moPending')?.classList.contains('open')) renderPendingList();
       }
     }
+    healPendingStatus();
   } catch(e) {}
 }
 async function _poll() {
@@ -3849,21 +3881,23 @@ async function openPendingModal() {
 }
 
 function renderPendingList() {
-  const pending = (S.pending || []).slice();
+  const rank = {pending:0, approved:1, paid:2, rejected:3};
+  const pending = (S.pending || []).slice().sort((a,b)=> (rank[(a.status||'pending').toLowerCase()]??9) - (rank[(b.status||'pending').toLowerCase()]??9));
   const el = document.getElementById('pendingList');
   if (!pending.length) {
-    el.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text-muted)">✅ No pending submissions for this year.</div>';
+    el.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text-muted)">✅ No submissions yet.</div>';
     return;
   }
   el.innerHTML = pending.map(p => {
     const statusKey = (p.status || 'pending').toLowerCase();
     const statusBadge = {
       pending:  '<span class="badge b-bank">Pending Review</span>',
-      approved: '<span class="badge b-paid">Approved</span>',
+      approved: '<span class="badge b-bank" style="background:#fff7e0;color:#92600a">Approved · unpaid</span>',
+      paid:     '<span class="badge b-paid">Paid</span>',
       rejected: '<span class="badge b-due">Rejected</span>'
     }[statusKey] || '';
     return `
-      <div style="border:1px solid var(--border);border-radius:var(--r);padding:14px;margin-bottom:10px;${(p.status||'').toLowerCase()==='approved'?'opacity:.6':''}">
+      <div style="border:1px solid var(--border);border-radius:var(--r);padding:14px;margin-bottom:10px;${(p.status||'').toLowerCase()!=='pending'?'opacity:.55':''}">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
           <div style="flex:1">
             <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:4px">${p.category} — ${p.remark||'No description'}</div>
@@ -3888,6 +3922,16 @@ function renderPendingList() {
 async function approveExp(id) {
   const p = (S.pending || []).find(x => x.id === id);
   if (!p) return;
+  /* Idempotent: never create a second ledger expense for the same submission */
+  const dupe = (yd().expenses||[]).find(e => String(e.pendingId||'') === String(p.id));
+  if (dupe) {
+    p.status = dupe.paid ? 'paid' : 'approved';
+    sv();
+    if (API.url) API.reviewExpense(cYear, id, p.status, '').catch(()=>{});
+    renderPendingList(); updatePendingBadge(); filterExp();
+    toast('ℹ Already in ledger — no duplicate created');
+    return;
+  }
   if (p.year && p.year !== cYear) { toast('⚠ This expense belongs to FY '+p.year+'. Switch to that year (top link) and approve it there.'); return; }
 
   /* Add to main expense ledger */
