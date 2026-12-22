@@ -1324,7 +1324,10 @@ function showLoadingOverlay(show) {
     <div id="tab-expenses" class="tab-panel">
       <div class="page-header">
         <div><div class="page-title">Expense Ledger</div><div class="page-subtitle">All expense transactions for the current financial year</div></div>
-        <button class="btn btn-primary" id="btnAddExp" onclick="openExpMo()">+ Add Expense</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-ghost" id="btnExpXls" onclick="exportExpensesXlsx()">⬇ Export Excel</button>
+          <button class="btn btn-primary" id="btnAddExp" onclick="openExpMo()">+ Add Expense</button>
+        </div>
       </div>
       <!-- Pending approvals banner for Treasurer -->
       <div id="pendingApprovalsBanner" class="hidden" style="margin-bottom:16px">
@@ -2226,7 +2229,7 @@ function logout() {
 
 function applyPerms() {
   const edit = canEd();
-  ['btnAddExp','btnAddSub','btnAddSgt','btnAddMisc','btnAddMem','btnBudMgr','btnAddJrnl'].forEach(id => {
+  ['btnAddExp','btnExpXls','btnAddSub','btnAddSgt','btnAddMisc','btnAddMem','btnBudMgr','btnAddJrnl'].forEach(id => {
     const el = document.getElementById(id); if (el) el.disabled = !edit;
   });
   applyNavPerms();
@@ -2522,6 +2525,80 @@ function filterExp() {
     return av<bv?-expSrt.d:av>bv?expSrt.d:0;
   });
   expPage=1; renderExpTbl();
+}
+
+/* ── Export all expenses of the current year to Excel (Treasurer only) ── */
+function _loadXlsxLib() {
+  return new Promise((res, rej) => {
+    if (window.XLSX) return res(window.XLSX);
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+    sc.onload = () => window.XLSX ? res(window.XLSX) : rej(new Error('lib'));
+    sc.onerror = () => rej(new Error('offline'));
+    document.head.appendChild(sc);
+  });
+}
+function _expRows() {
+  const d = yd();
+  return (d.expenses||[]).slice().sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(e => {
+    const tab = /\[Tabler submitted\]/.test(e.remark||'');
+    return {
+      'Date': e.date ? isoToLocalDate(e.date) : '',
+      'Category': e.category||'',
+      'Description': (e.remark||'').replace(/\s*\[Tabler submitted\]/,'').trim(),
+      'Paid By': e.name||'',
+      'Mode': e.mode||'',
+      'Quarter': e.period||dateToQ(e.date),
+      'Amount (₹)': +e.amount||0,
+      'Status': e.paid ? 'Paid' : 'Unpaid',
+      'Source': tab ? 'Tabler submission' : 'Treasurer entry'
+    };
+  });
+}
+async function exportExpensesXlsx() {
+  if (!canEd()) { toast('Only the Treasurer can export', 'err'); return; }
+  const rows = _expRows();
+  if (!rows.length) { toast('No expenses to export', 'err'); return; }
+  const d = yd();
+  /* Category summary */
+  const cats = {};
+  rows.forEach(r => {
+    const c = cats[r.Category] || (cats[r.Category] = { paid:0, unpaid:0 });
+    r.Status==='Paid' ? c.paid += r['Amount (₹)'] : c.unpaid += r['Amount (₹)'];
+  });
+  Object.keys(d.budgets||{}).forEach(c => { if (!cats[c]) cats[c] = { paid:0, unpaid:0 }; });
+  const sum = Object.keys(cats).sort().map(c => {
+    const budget = +((d.budgets||{})[c]?.annual)||0, tot = cats[c].paid + cats[c].unpaid;
+    return { 'Category':c, 'Annual Budget (₹)':budget, 'Paid (₹)':cats[c].paid, 'Unpaid (₹)':cats[c].unpaid,
+             'Total Spent (₹)':tot, 'Remaining (₹)':budget - tot };
+  });
+  const tot = k => rows.reduce((a,r)=>a+(k(r)?r['Amount (₹)']:0),0);
+  const fname = 'JRT273_Expenses_' + cYear + '_' + td() + '.xlsx';
+  try {
+    toast('Preparing Excel…');
+    const X = await _loadXlsxLib();
+    const wb = X.utils.book_new();
+    const ws = X.utils.json_to_sheet(rows);
+    ws['!cols'] = [{wch:12},{wch:28},{wch:48},{wch:20},{wch:8},{wch:9},{wch:13},{wch:9},{wch:18}];
+    ws['!autofilter'] = { ref: ws['!ref'] };
+    ws['!freeze'] = { xSplit:0, ySplit:1 };
+    X.utils.sheet_add_aoa(ws, [[], ['','','','','','TOTAL', tot(()=>true)], ['','','','','','Paid', tot(r=>r.Status==='Paid')], ['','','','','','Unpaid', tot(r=>r.Status!=='Paid')]], { origin: -1 });
+    X.utils.book_append_sheet(wb, ws, 'Expenses');
+    const ws2 = X.utils.json_to_sheet(sum);
+    ws2['!cols'] = [{wch:30},{wch:18},{wch:14},{wch:14},{wch:16},{wch:16}];
+    X.utils.book_append_sheet(wb, ws2, 'Category Summary');
+    X.writeFile(wb, fname);
+    toast('✅ Exported ' + rows.length + ' expenses');
+  } catch(e) {
+    /* Offline fallback: CSV that Excel opens directly */
+    const esc = v => '"' + String(v).replace(/"/g,'""') + '"';
+    const keys = Object.keys(rows[0]);
+    const csv = '\uFEFF' + [keys.map(esc).join(',')].concat(rows.map(r=>keys.map(k=>esc(r[k])).join(','))).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'}));
+    a.download = fname.replace('.xlsx','.csv'); document.body.appendChild(a); a.click(); a.remove();
+    toast('Offline — downloaded as CSV (opens in Excel)');
+  }
 }
 
 function srt(k) {
