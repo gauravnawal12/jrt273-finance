@@ -1325,7 +1325,7 @@ function showLoadingOverlay(show) {
       <div class="page-header">
         <div><div class="page-title">Expense Ledger</div><div class="page-subtitle">All expense transactions for the current financial year</div></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-ghost" id="btnExpXls" onclick="exportExpensesXlsx()">⬇ Export Excel</button>
+          <button class="btn btn-ghost" id="btnExpXls" onclick="exportExpensesXlsx()">⬇ Export Excel (Full Report)</button>
           <button class="btn btn-primary" id="btnAddExp" onclick="openExpMo()">+ Add Expense</button>
         </div>
       </div>
@@ -2587,8 +2587,110 @@ async function exportExpensesXlsx() {
     const ws2 = X.utils.json_to_sheet(sum);
     ws2['!cols'] = [{wch:30},{wch:18},{wch:14},{wch:14},{wch:16},{wch:16}];
     X.utils.book_append_sheet(wb, ws2, 'Category Summary');
+    /* Ledger by Head: every expense grouped under its category with subtotals */
+    const aoa = [['JRT 273 — Expense Ledger by Head — FY ' + cYear], [],
+                 ['Date','Description','Paid By','Mode','Qtr','Status','Amount (₹)']];
+    let grand = 0, grandPaid = 0;
+    Object.keys(cats).sort().forEach(c => {
+      const list = rows.filter(r => r.Category === c);
+      const budget = +((d.budgets||{})[c]?.annual)||0;
+      if (!list.length && !budget) return;
+      aoa.push([], [c.toUpperCase(), '', '', '', '', 'Annual budget', budget]);
+      let sub = 0, subPaid = 0;
+      list.forEach(r => {
+        aoa.push([r.Date, r.Description, r['Paid By'], r.Mode, r.Quarter, r.Status, r['Amount (₹)']]);
+        sub += r['Amount (₹)']; if (r.Status === 'Paid') subPaid += r['Amount (₹)'];
+      });
+      aoa.push(['', '', '', '', '', 'Subtotal — ' + c, sub],
+               ['', '', '', '', '', '   of which Paid', subPaid],
+               ['', '', '', '', '', '   of which Unpaid', sub - subPaid],
+               ['', '', '', '', '', 'Budget remaining', budget - sub]);
+      grand += sub; grandPaid += subPaid;
+    });
+    aoa.push([], ['', '', '', '', '', 'GRAND TOTAL', grand],
+                 ['', '', '', '', '', '   Paid', grandPaid],
+                 ['', '', '', '', '', '   Unpaid', grand - grandPaid]);
+    const ws3 = X.utils.aoa_to_sheet(aoa);
+    ws3['!cols'] = [{wch:14},{wch:52},{wch:20},{wch:8},{wch:6},{wch:30},{wch:14}];
+    X.utils.book_append_sheet(wb, ws3, 'Ledger by Head');
+
+    /* ── Financial position — same formulas as the P&L screen ── */
+    const sum_ = (arr, fn) => arr.reduce((t,x)=>t+(+fn(x)||0),0);
+    const subs = d.subscriptions||[], sgtI = d.sgtIncome||[], miscI = d.miscIncome||[], jr = d.journal||[], exps = d.expenses||[];
+    const subC = sum_(subs.filter(x=>x.mode==='Cash'), x=>x.amount), subB = sum_(subs.filter(x=>x.mode==='Bank'), x=>x.amount);
+    const sgtT = sum_(sgtI, x=>x.amount), miscT = sum_(miscI, x=>x.amount);
+    const totInc = subC + subB + sgtT + miscT;
+    const bO = +d.settings?.bankOpen||0, cO = +d.settings?.cashOpen||0;
+    const jEff = (who) => jr.reduce((t,j)=>{
+      if (j.type==='contra'||j.type==='loan_given'||j.type==='loan_repaid') { if (j.from===who) return t-j.amount; if (j.to===who) return t+j.amount; }
+      if (j.type==='loan_received' && j.to===who) return t+j.amount;
+      return t; },0);
+    const jB = jEff('Bank'), jC = jEff('Cash');
+    const ePaidB = sum_(exps.filter(e=>e.paid&&e.mode==='Bank'), e=>e.amount), ePaidC = sum_(exps.filter(e=>e.paid&&e.mode==='Cash'), e=>e.amount);
+    const eUnpB  = sum_(exps.filter(e=>!e.paid&&e.mode==='Bank'), e=>e.amount), eUnpC  = sum_(exps.filter(e=>!e.paid&&e.mode==='Cash'), e=>e.amount);
+    const actualBank = bO + subB + jB - ePaidB, actualCash = cO + subC + sgtT + miscT + jC - ePaidC;
+    const netBank = actualBank - eUnpB, netCash = actualCash - eUnpC;
+    const eTot = ePaidB+ePaidC+eUnpB+eUnpC;
+    const S_ = [
+      ['JRT 273 — Financial Summary — FY ' + cYear], ['Generated on ' + td()], [],
+      ['OPENING BALANCES', 'Bank (₹)', 'Cash (₹)', 'Total (₹)'],
+      ['Opening balance', bO, cO, bO+cO], [],
+      ['INCOME', 'Bank (₹)', 'Cash (₹)', 'Total (₹)'],
+      ['Member subscriptions', subB, subC, subB+subC],
+      ['Sergeanting income', 0, sgtT, sgtT],
+      ['Miscellaneous income', 0, miscT, miscT],
+      ['Total income', subB, subC+sgtT+miscT, totInc], [],
+      ['EXPENSES', 'Bank (₹)', 'Cash (₹)', 'Total (₹)'],
+      ['Paid expenses', ePaidB, ePaidC, ePaidB+ePaidC],
+      ['Unpaid (approved, not yet paid)', eUnpB, eUnpC, eUnpB+eUnpC],
+      ['Total expenses', ePaidB+eUnpB, ePaidC+eUnpC, eTot], [],
+      ['JOURNAL (net effect)', 'Bank (₹)', 'Cash (₹)', 'Total (₹)'],
+      ['Contra / loans — net', jB, jC, jB+jC], [],
+      ['CURRENT POSITION', 'Bank (₹)', 'Cash (₹)', 'Total (₹)'],
+      ['Actual balance now (opening + income + journal − PAID expenses)', actualBank, actualCash, actualBank+actualCash],
+      ['Less: unpaid obligations', -eUnpB, -eUnpC, -(eUnpB+eUnpC)],
+      ['Net balance after clearing all unpaid (as on P&L screen)', netBank, netCash, netBank+netCash], [],
+      ['Surplus / (Deficit) = opening + income − all expenses', '', '', bO+cO+totInc-eTot]
+    ];
+    const wsS = X.utils.aoa_to_sheet(S_);
+    wsS['!cols'] = [{wch:62},{wch:16},{wch:16},{wch:16}];
+
+    /* Income sheets */
+    const subRows = subs.slice().sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(x=>({
+      'Date': isoToLocalDate(x.date||''), 'Member': x.memberName||'', 'Type': x.memberType||'', 'Mode': x.mode||'', 'Amount (₹)': +x.amount||0, 'Remark': x.remark||'' }));
+    subRows.push({}, {'Member':'TOTAL','Amount (₹)':subB+subC});
+    const wsSub = X.utils.json_to_sheet(subRows);
+    wsSub['!cols'] = [{wch:12},{wch:26},{wch:9},{wch:8},{wch:13},{wch:30}];
+    const mem = (d.members||[]).filter(m=>m.status==='active' && m.type!=='Guest').map(m=>{
+      const rate = getSubRate(m.type), pd = getMemberPaid(m.name), du = getMemberDue(m.name, m.type);
+      return { 'Member':m.name, 'Type':m.type, 'Annual Due (₹)':rate.annual, 'Paid — Cash (₹)':pd.cash, 'Paid — Bank (₹)':pd.bank,
+               'Total Paid (₹)':pd.total, 'Balance — Cash (₹)':du.cash, 'Balance — Bank (₹)':du.bank, 'Balance Total (₹)':du.total,
+               'Status': du.total<0?'Overpaid':du.total===0?'Cleared':'Due' };
+    });
+    mem.push({}, {'Member':'TOTAL','Annual Due (₹)':sum_(mem,r=>r['Annual Due (₹)']),'Paid — Cash (₹)':sum_(mem,r=>r['Paid — Cash (₹)']),
+      'Paid — Bank (₹)':sum_(mem,r=>r['Paid — Bank (₹)']),'Total Paid (₹)':sum_(mem,r=>r['Total Paid (₹)']),'Balance Total (₹)':sum_(mem,r=>r['Balance Total (₹)'])});
+    const wsMem = X.utils.json_to_sheet(mem);
+    wsMem['!cols'] = [{wch:26},{wch:9},{wch:14},{wch:15},{wch:15},{wch:14},{wch:17},{wch:17},{wch:16},{wch:10}];
+    const oth = [].concat(
+      sgtI.map(x=>({'Date':isoToLocalDate(x.date||''),'Head':'Sergeanting','Name / Description':x.name||'','Mode':x.mode||'Cash','Amount (₹)':+x.amount||0})),
+      miscI.map(x=>({'Date':isoToLocalDate(x.date||''),'Head':'Miscellaneous','Name / Description':x.desc||'','Mode':x.mode||'Cash','Amount (₹)':+x.amount||0}))
+    ).sort((a,b)=>String(a.Date).localeCompare(String(b.Date)));
+    oth.push({}, {'Name / Description':'TOTAL','Amount (₹)':sgtT+miscT});
+    const wsOth = X.utils.json_to_sheet(oth);
+    wsOth['!cols'] = [{wch:12},{wch:15},{wch:50},{wch:8},{wch:13}];
+    const jrRows = jr.slice().sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(j=>({
+      'Date':isoToLocalDate(j.date||''),'Type':j.type||'','From':j.from||'','To':j.to||'','Amount (₹)':+j.amount||0,'Description':j.desc||'' }));
+    const wsJ = X.utils.json_to_sheet(jrRows.length ? jrRows : [{'Date':'','Type':'No journal entries'}]);
+    wsJ['!cols'] = [{wch:12},{wch:16},{wch:24},{wch:24},{wch:13},{wch:40}];
+
+    X.utils.book_append_sheet(wb, wsS, 'Summary');
+    X.utils.book_append_sheet(wb, wsSub, 'Subscriptions');
+    X.utils.book_append_sheet(wb, wsMem, 'Member Dues');
+    X.utils.book_append_sheet(wb, wsOth, 'Sgt & Misc Income');
+    X.utils.book_append_sheet(wb, wsJ, 'Journal');
+    wb.SheetNames = ['Summary','Expenses','Ledger by Head','Category Summary','Subscriptions','Member Dues','Sgt & Misc Income','Journal'];
     X.writeFile(wb, fname);
-    toast('✅ Exported ' + rows.length + ' expenses');
+    toast('✅ Full report exported');
   } catch(e) {
     /* Offline fallback: CSV that Excel opens directly */
     const esc = v => '"' + String(v).replace(/"/g,'""') + '"';
